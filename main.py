@@ -1,4 +1,5 @@
 import os
+import getpass
 import cv2
 import threading
 import time
@@ -51,6 +52,10 @@ class CryptoshieldApp:
         # Start USB Watcher daemon to track removable drives
         self.usb_watcher_thread = threading.Thread(target=self._usb_watcher_daemon, daemon=True)
         self.usb_watcher_thread.start()
+
+    def _ui(self, func, *args, **kwargs):
+        """Marshals a callable onto the Tkinter main thread."""
+        self.root.after(0, lambda: func(*args, **kwargs))
 
     def list_removable_drives(self) -> list[dict]:
         """Queries lsblk to list removable USB drive mountpoints on Linux."""
@@ -105,7 +110,7 @@ class CryptoshieldApp:
                             })
             
             # Fallback scanning of common mount directories
-            username = os.environ.get("USER", "nishant")
+            username = os.environ.get("USER") or getpass.getuser()
             for base_dir in [f"/media/{username}", f"/run/media/{username}"]:
                 if os.path.exists(base_dir):
                     for d in os.listdir(base_dir):
@@ -157,19 +162,11 @@ class CryptoshieldApp:
             first_drive = drives[0]
             self.selected_drive_path = first_drive["path"]
             
-            # Load Biometric Model if present on USB
+            # Do not load unauthenticated biometric.dat from USB before PIN verification
+            self.face_auth.clear_model()
             biometric_path = os.path.join(self.selected_drive_path, ".secure_vault", "biometric.dat")
             if os.path.exists(biometric_path):
-                try:
-                    shutil.copy(biometric_path, self.face_auth.model_path)
-                    self.face_auth.recognizer.read(self.face_auth.model_path)
-                    self.face_auth.is_trained = True
-                    self.gui.log("Biometric profile loaded from USB drive. Face ID active.")
-                except Exception as e:
-                    self.gui.log(f"[ERROR] Failed to load biometric model: {e}")
-                    self.face_auth.is_trained = False
-            else:
-                self.face_auth.clear_model()
+                self.gui.log("Encrypted biometric profile detected on USB. Enter PIN to verify and unlock.")
                 
             # Check if vault is initialized
             if self.encryptor.is_vault_initialized(self.selected_drive_path):
@@ -194,19 +191,11 @@ class CryptoshieldApp:
         """Selected by dropdown select callback."""
         self.selected_drive_path = path
         
-        # Load Biometric Model if present on USB
+        # Do not load unauthenticated biometric.dat from USB before PIN verification
+        self.face_auth.clear_model()
         biometric_path = os.path.join(path, ".secure_vault", "biometric.dat")
         if os.path.exists(biometric_path):
-            try:
-                shutil.copy(biometric_path, self.face_auth.model_path)
-                self.face_auth.recognizer.read(self.face_auth.model_path)
-                self.face_auth.is_trained = True
-                self.gui.log("Biometric profile loaded from selected USB drive. Face ID active.")
-            except Exception as e:
-                self.gui.log(f"[ERROR] Failed to load biometric model: {e}")
-                self.face_auth.is_trained = False
-        else:
-            self.face_auth.clear_model()
+            self.gui.log("Encrypted biometric profile detected on selected USB. Enter PIN to verify and unlock.")
 
         if self.encryptor.is_vault_initialized(path):
             label = self.encryptor.get_vault_label(path)
@@ -266,16 +255,18 @@ class CryptoshieldApp:
     def _train_enrollment_model(self):
         success = self.face_auth.train_model(self.enroll_samples)
         self.enroll_samples.clear()
-        
-        if success:
-            self.gui.log("[SUCCESS] Biometric face profile registered successfully.")
-            self.gui.enroll_status_lbl.config(text="Enrollment Complete!", fg=self.gui.accent_green)
-            messagebox.showinfo("Biometrics Setup", "Biometric face profile successfully saved!")
-        else:
-            self.gui.log("[ERROR] Biometric registration failed. Try again under better lighting.")
-            self.gui.enroll_status_lbl.config(text="Registration Failed. Try again.", fg=self.gui.accent_red)
-        
-        self.gui.btn_enroll_face.config(state="normal")
+
+        def finish_ui():
+            if success:
+                self.gui.log("[SUCCESS] Biometric face profile registered successfully.")
+                self.gui.enroll_status_lbl.config(text="Enrollment Complete!", fg=self.gui.accent_green)
+                messagebox.showinfo("Biometrics Setup", "Biometric face profile successfully saved!")
+            else:
+                self.gui.log("[ERROR] Biometric registration failed. Try again under better lighting.")
+                self.gui.enroll_status_lbl.config(text="Registration Failed. Try again.", fg=self.gui.accent_red)
+            self.gui.btn_enroll_face.config(state="normal")
+
+        self._ui(finish_ui)
 
     def handle_face_enrollment(self, pin):
         if self.is_enrolling:
@@ -304,33 +295,37 @@ class CryptoshieldApp:
         threading.Thread(target=self._format_vault_thread, args=(pin, label)).start()
 
     def _format_vault_thread(self, pin, label):
-        self.gui.log(f"Encrypting and securing USB drive at {self.selected_drive_path}...")
-        self.gui.btn_setup_vault.config(state="disabled")
-        
+        self._ui(self.gui.log, f"Encrypting and securing USB drive at {self.selected_drive_path}...")
+        self._ui(self.gui.btn_setup_vault.config, state="disabled")
+
         # 1. Lock drive (creates vault metadata, encrypts files, saves index)
         success, msg = self.encryptor.lock_drive(self.selected_drive_path, pin, label)
-        
-        if success:
-            # 2. Copy the trained biometric model to the USB vault
-            biometric_dest = os.path.join(self.selected_drive_path, ".secure_vault", "biometric.dat")
-            try:
-                shutil.copy(self.face_auth.model_path, biometric_dest)
-            except Exception as e:
-                self.gui.log(f"[WARNING] Failed to write biometric file to USB: {e}")
 
-            # 3. Save the PIN locally for Face ID auto-unlock
-            self._save_local_pin(pin)
-            self.gui.log(f"[SUCCESS] {msg}")
-            
-            messagebox.showinfo("Vault Initialized", f"Vault '{label}' initialized and locked successfully!\nAll files are now encrypted.")
-            self.gui.setup_pin_entry.delete(0, tk.END)
-            # Sync states
-            self.handle_drives_change(self.list_removable_drives())
-        else:
-            self.gui.log(f"[ERROR] {msg}")
-            messagebox.showerror("Error", f"Failed to initialize vault: {msg}")
-            
-        self.gui.btn_setup_vault.config(state="normal")
+        bio_warn = None
+        if success:
+            # 2. Encrypt and authenticate the trained biometric model onto the USB vault
+            try:
+                key = self.encryptor.get_vault_key(self.selected_drive_path, pin)
+                self.encryptor.save_biometric_model(self.selected_drive_path, key, self.face_auth.model_path)
+            except Exception as e:
+                bio_warn = f"[WARNING] Failed to write encrypted biometric file to USB: {e}"
+
+        drives = self.list_removable_drives() if success else None
+
+        def finish_ui():
+            if bio_warn:
+                self.gui.log(bio_warn)
+            if success:
+                self.gui.log(f"[SUCCESS] {msg}")
+                messagebox.showinfo("Vault Initialized", f"Vault '{label}' initialized and locked successfully!\nAll files are now encrypted.")
+                self.gui.setup_pin_entry.delete(0, tk.END)
+                self.handle_drives_change(drives)
+            else:
+                self.gui.log(f"[ERROR] {msg}")
+                messagebox.showerror("Error", f"Failed to initialize vault: {msg}")
+            self.gui.btn_setup_vault.config(state="normal")
+
+        self._ui(finish_ui)
 
     def handle_unlock_request(self, pin):
         """Verifies PIN, derives key, and opens the Secure File Explorer."""
@@ -347,26 +342,38 @@ class CryptoshieldApp:
     def _unlock_vault_thread(self, pin):
         try:
             key = self.encryptor.get_vault_key(self.selected_drive_path, pin)
+
+            # Decrypt and verify authenticated biometric model if present in vault
+            if self.encryptor.load_biometric_model(self.selected_drive_path, key, self.face_auth.model_path):
+                self.face_auth.recognizer.read(self.face_auth.model_path)
+                self.face_auth.is_trained = True
+
             self.vault_key = key
-            
+
             # Load index files list
             index = self.encryptor.load_index(self.selected_drive_path, key)
             files_dict = index.get("files", {})
-            
+
             self.is_auto_unlocking = False
             self.is_unlocking = False
-            
-            # Switch GUI to secure explorer
-            self.gui.log(f"[SUCCESS] Vault decrypted. Loaded {len(files_dict)} files.")
-            self.gui.show_vault_explorer(files_dict)
-            
+
+            def on_success():
+                self.gui.log(f"[SUCCESS] Vault decrypted. Loaded {len(files_dict)} files.")
+                self.gui.show_vault_explorer(files_dict)
+
+            self._ui(on_success)
+
         except Exception as e:
             self.is_auto_unlocking = False
             self.is_unlocking = False
-            self.gui.log(f"[AUTH FAILED] Incorrect PIN or corrupted index: {e}")
-            self.gui.entered_pin = ""
-            self.gui.pin_display_var.set("RETRY PIN")
-            messagebox.showerror("Error", "Authentication Failed. Incorrect PIN.")
+
+            def on_failure(err=e):
+                self.gui.log(f"[AUTH FAILED] Incorrect PIN or corrupted index: {err}")
+                self.gui.entered_pin = ""
+                self.gui.pin_display_var.set("RETRY PIN")
+                messagebox.showerror("Error", "Authentication Failed. Incorrect PIN or tampered vault.")
+
+            self._ui(on_failure)
 
     def open_file_locally(self, filepath):
         """Cross-platform helper to open a file with the system default viewer."""
@@ -419,18 +426,21 @@ class CryptoshieldApp:
             success_count = 0
             for local_path in files:
                 filename = os.path.basename(local_path)
-                self.gui.log(f"Encrypting and adding file: {filename}...")
+                self._ui(self.gui.log, f"Encrypting and adding file: {filename}...")
                 success = self.encryptor.add_file_to_vault(self.selected_drive_path, self.vault_key, local_path, filename)
                 if success:
                     success_count += 1
-            
-            self.gui.log(f"[SUCCESS] Encrypted and added {success_count}/{len(files)} files to vault.")
-            
-            # Refresh Treeview
+
             index = self.encryptor.load_index(self.selected_drive_path, self.vault_key)
-            self.gui.populate_explorer(index.get("files", {}))
-            
-        threading.Thread(target=run_add).start()
+            files_dict = index.get("files", {})
+
+            def finish_ui():
+                self.gui.log(f"[SUCCESS] Encrypted and added {success_count}/{len(files)} files to vault.")
+                self.gui.populate_explorer(files_dict)
+
+            self._ui(finish_ui)
+
+        threading.Thread(target=run_add, daemon=True).start()
 
     def add_folder_click(self):
         """Triggered to encrypt and add a local folder to the vault recursively."""
@@ -445,7 +455,7 @@ class CryptoshieldApp:
             folder_name = os.path.basename(folder)
             success_count = 0
             total_count = 0
-            
+
             for root, dirs, files in os.walk(folder):
                 for file in files:
                     total_count += 1
@@ -453,19 +463,22 @@ class CryptoshieldApp:
                     rel_path = os.path.relpath(local_path, os.path.dirname(folder))
                     # Standardize relative paths to forward slashes
                     rel_path = rel_path.replace(os.sep, '/')
-                    
-                    self.gui.log(f"Encrypting and adding: {rel_path}...")
+
+                    self._ui(self.gui.log, f"Encrypting and adding: {rel_path}...")
                     success = self.encryptor.add_file_to_vault(self.selected_drive_path, self.vault_key, local_path, rel_path)
                     if success:
                         success_count += 1
-                        
-            self.gui.log(f"[SUCCESS] Encrypted folder '{folder_name}'. Added {success_count}/{total_count} files.")
-            
-            # Refresh Treeview
+
             index = self.encryptor.load_index(self.selected_drive_path, self.vault_key)
-            self.gui.populate_explorer(index.get("files", {}))
-            
-        threading.Thread(target=run_add_folder).start()
+            files_dict = index.get("files", {})
+
+            def finish_ui():
+                self.gui.log(f"[SUCCESS] Encrypted folder '{folder_name}'. Added {success_count}/{total_count} files.")
+                self.gui.populate_explorer(files_dict)
+
+            self._ui(finish_ui)
+
+        threading.Thread(target=run_add_folder, daemon=True).start()
 
     def extract_selected_click(self):
         """Extracts and decrypts selected files/folders to a local destination."""
@@ -481,41 +494,52 @@ class CryptoshieldApp:
         if not dest_dir:
             return
             
+        # Read Treeview selection on main thread before spawning worker
+        selected_values = [
+            self.gui.tree.item(item, "values")
+            for item in selected_items
+            if self.gui.tree.item(item, "values")
+        ]
+
         def run_extract():
             index = self.encryptor.load_index(self.selected_drive_path, self.vault_key)
             files_dict = index.get("files", {})
-            
-            self.gui.log(f"Extracting {len(selected_items)} selected items to {dest_dir}...")
-            
+
+            self._ui(self.gui.log, f"Extracting {len(selected_values)} selected items to {dest_dir}...")
+
             success_count = 0
-            for item in selected_items:
-                values = self.gui.tree.item(item, "values")
-                if not values:
-                    continue
+            for values in selected_values:
                 size, item_type, rel_path = values
-                
+
                 if item_type == "File":
-                    # Decrypt single file
                     file_info = files_dict.get(rel_path)
                     if file_info:
-                        dest_path = os.path.join(dest_dir, rel_path)
-                        success = self.encryptor.extract_file_from_vault(self.selected_drive_path, self.vault_key, file_info["id"], dest_path)
-                        if success:
+                        try:
+                            dest_path = self.encryptor._safe_join(dest_dir, rel_path)
+                        except ValueError as e:
+                            self._ui(self.gui.log, f"[SECURITY] Skipped unsafe path '{rel_path}': {e}")
+                            continue
+                        if self.encryptor.extract_file_from_vault(self.selected_drive_path, self.vault_key, file_info["id"], dest_path):
                             success_count += 1
                 else:
-                    # Decrypt all files matching folder prefix
                     prefix = rel_path + "/"
                     for path, file_info in files_dict.items():
                         if path.startswith(prefix):
-                            dest_path = os.path.join(dest_dir, path)
-                            success = self.encryptor.extract_file_from_vault(self.selected_drive_path, self.vault_key, file_info["id"], dest_path)
-                            if success:
+                            try:
+                                dest_path = self.encryptor._safe_join(dest_dir, path)
+                            except ValueError as e:
+                                self._ui(self.gui.log, f"[SECURITY] Skipped unsafe path '{path}': {e}")
+                                continue
+                            if self.encryptor.extract_file_from_vault(self.selected_drive_path, self.vault_key, file_info["id"], dest_path):
                                 success_count += 1
-                                
-            self.gui.log(f"[SUCCESS] Extracted successfully.")
-            messagebox.showinfo("Extraction Complete", f"Successfully extracted decrypted files to:\n{dest_dir}")
-            
-        threading.Thread(target=run_extract).start()
+
+            def finish_ui():
+                self.gui.log(f"[SUCCESS] Extracted {success_count} files successfully.")
+                messagebox.showinfo("Extraction Complete", f"Successfully extracted decrypted files to:\n{dest_dir}")
+
+            self._ui(finish_ui)
+
+        threading.Thread(target=run_extract, daemon=True).start()
 
     def delete_selected_click(self):
         """Shreds and deletes selected files/folders from the vault."""
@@ -536,34 +560,40 @@ class CryptoshieldApp:
         if not confirm:
             return
             
+        # Read Treeview selection on main thread before spawning worker
+        selected_values = [
+            self.gui.tree.item(item, "values")
+            for item in selected_items
+            if self.gui.tree.item(item, "values")
+        ]
+
         def run_delete():
             index = self.encryptor.load_index(self.selected_drive_path, self.vault_key)
             files_dict = index.get("files", {})
-            
-            for item in selected_items:
-                values = self.gui.tree.item(item, "values")
-                if not values:
-                    continue
+
+            for values in selected_values:
                 size, item_type, rel_path = values
-                
+
                 if item_type == "File":
-                    self.gui.log(f"Shredding file: {rel_path}...")
+                    self._ui(self.gui.log, f"Shredding file: {rel_path}...")
                     self.encryptor.delete_file_from_vault(self.selected_drive_path, self.vault_key, rel_path)
                 else:
-                    # Delete folder and all nested files matching prefix
                     prefix = rel_path + "/"
                     paths_to_delete = [p for p in files_dict.keys() if p.startswith(prefix)]
                     for path in paths_to_delete:
-                        self.gui.log(f"Shredding file: {path}...")
+                        self._ui(self.gui.log, f"Shredding file: {path}...")
                         self.encryptor.delete_file_from_vault(self.selected_drive_path, self.vault_key, path)
-            
-            self.gui.log("[SUCCESS] Selected items shredded and deleted from vault.")
-            
-            # Refresh Treeview
+
             updated_index = self.encryptor.load_index(self.selected_drive_path, self.vault_key)
-            self.gui.populate_explorer(updated_index.get("files", {}))
-            
-        threading.Thread(target=run_delete).start()
+            files_after = updated_index.get("files", {})
+
+            def finish_ui():
+                self.gui.log("[SUCCESS] Selected items shredded and deleted from vault.")
+                self.gui.populate_explorer(files_after)
+
+            self._ui(finish_ui)
+
+        threading.Thread(target=run_delete, daemon=True).start()
 
     def lock_drive_click(self):
         """Locks the vault, clears AES key, shreds temp files, and returns to main screen."""
@@ -613,28 +643,25 @@ class CryptoshieldApp:
             
             def run_unprotect():
                 success, msg = self.encryptor.unprotect_drive(self.selected_drive_path, entered_pin)
-                if success:
-                    # Clear local credentials
-                    pin_file = os.path.join(self.data_dir, "secure_pin.dat")
-                    if os.path.exists(pin_file):
-                        try:
-                            os.remove(pin_file)
-                        except Exception:
-                            pass
-                    self.face_auth.clear_model()
-                    self.vault_key = None
-                    self.encryptor.cleanup_temp_files()
-                    
-                    self.gui.log(f"[SUCCESS] {msg}")
-                    messagebox.showinfo("Restored", "USB drive successfully decrypted and restored to unprotected state.")
-                    self.gui.hide_vault_explorer()
-                    # Sync state
-                    self.handle_drives_change(self.list_removable_drives())
-                else:
-                    self.gui.log(f"[ERROR] {msg}")
-                    messagebox.showerror("Error", f"Unprotect failed: {msg}")
-                    
-            threading.Thread(target=run_unprotect).start()
+                drives = self.list_removable_drives() if success else None
+
+                def finish_ui():
+                    if success:
+                        self.face_auth.clear_model()
+                        self.vault_key = None
+                        self.encryptor.cleanup_temp_files()
+
+                        self.gui.log(f"[SUCCESS] {msg}")
+                        messagebox.showinfo("Restored", "USB drive successfully decrypted and restored to unprotected state.")
+                        self.gui.hide_vault_explorer()
+                        self.handle_drives_change(drives)
+                    else:
+                        self.gui.log(f"[ERROR] {msg}")
+                        messagebox.showerror("Error", f"Unprotect failed: {msg}")
+
+                self._ui(finish_ui)
+
+            threading.Thread(target=run_unprotect, daemon=True).start()
             
         tk.Button(pin_dialog, text="CONFIRM", bg="#14332e", fg=self.gui.accent_green, bd=0, padx=10, command=confirm_unprotect).pack(pady=5)
 
@@ -648,53 +675,14 @@ class CryptoshieldApp:
             
         self.root.destroy()
 
-    # ==========================================
-    # LOCAL CREDENTIAL AUTO-UNLOCK UTILITIES
-    # ==========================================
-
-    def _save_local_pin(self, pin: str):
-        """Saves the PIN locally, XOR-obfuscated to prevent plaintext visibility."""
-        try:
-            pin_file = os.path.join(self.data_dir, "secure_pin.dat")
-            xor_key = 0xAA
-            obfuscated = bytes([ord(c) ^ xor_key for c in pin])
-            with open(pin_file, "wb") as f:
-                f.write(obfuscated)
-        except Exception as e:
-            self.gui.log(f"[ERROR] Failed to save local PIN: {e}")
-
-    def _get_local_pin(self) -> str:
-        """Retrieves and de-obfuscates the locally saved PIN."""
-        try:
-            pin_file = os.path.join(self.data_dir, "secure_pin.dat")
-            if os.path.exists(pin_file):
-                with open(pin_file, "rb") as f:
-                    obfuscated = f.read()
-                xor_key = 0xAA
-                pin = "".join([chr(b ^ xor_key) for b in obfuscated])
-                return pin
-        except Exception as e:
-            self.gui.log(f"[ERROR] Failed to load local PIN: {e}")
-        return ""
-
     def _auto_unlock_via_face(self):
-        """Automatically unlocks the vault using the stored PIN when Face ID matches."""
+        """Prompts for PIN entry after Face ID verification (PIN is never cached insecurely on disk)."""
         if self.gui.is_unlocked or not self.face_match_status or self.is_auto_unlocking:
             return
-            
-        # Only auto-unlock if a vault exists
         if not self.selected_drive_path or not self.encryptor.is_vault_initialized(self.selected_drive_path):
             return
-            
-        local_pin = self._get_local_pin()
-        if local_pin:
-            self.is_auto_unlocking = True
-            self.gui.log("[BIO MATCH] Face verified. Auto-unlocking secure vault...")
-            self.gui.entered_pin = local_pin
-            self.gui.pin_display_var.set("● " * len(local_pin))
-            threading.Thread(target=self._unlock_vault_thread, args=(local_pin,)).start()
-        else:
-            self.gui.log("[WARNING] Face verified but no local PIN found. Enter PIN manually.")
+        self.is_auto_unlocking = True
+        self.gui.log("[BIO MATCH] Face verified. Please enter your PIN to decrypt the vault.")
 
 if __name__ == "__main__":
     root = tk.Tk()

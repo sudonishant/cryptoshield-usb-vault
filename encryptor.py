@@ -1,5 +1,6 @@
 import os
 import json
+import struct
 import uuid
 import shutil
 import tempfile
@@ -8,10 +9,36 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.backends import default_backend
 
+CHUNK_MAGIC = b"CSENC1"
+DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+
 class USBEncryptor:
     def __init__(self, iterations=100_000):
         self.iterations = iterations
         self.temp_dirs = []
+
+    def _safe_join(self, base_dir: str, rel_path: str) -> str:
+        """
+        Safely resolves rel_path inside base_dir, blocking path traversal
+        (absolute paths, '..' escapes, and symlink escapes).
+        """
+        if not rel_path or not isinstance(rel_path, str):
+            raise ValueError("Relative path must be a non-empty string")
+        normalized_rel = rel_path.replace("\\", "/")
+        if os.path.isabs(rel_path) or normalized_rel.startswith("/"):
+            raise ValueError(f"Absolute path not allowed: {rel_path}")
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(os.path.join(base_real, *normalized_rel.split("/")))
+        if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+            raise ValueError(f"Path traversal detected: {rel_path}")
+        return target_real
+
+    def _safe_file_id_path(self, data_dir: str, file_id: str) -> str:
+        """Validates that file_id resolves strictly inside data_dir."""
+        if not file_id or "/" in file_id or "\\" in file_id or file_id in (".", ".."):
+            raise ValueError(f"Invalid vault file ID: {file_id}")
+        return self._safe_join(data_dir, file_id)
 
     def derive_key(self, pin: str, salt: bytes) -> bytes:
         """Derives a strong 256-bit AES key from the numeric PIN using PBKDF2."""
@@ -39,6 +66,76 @@ class USBEncryptor:
         ciphertext = encrypted_data[12:]
         aesgcm = AESGCM(key)
         return aesgcm.decrypt(nonce, ciphertext, None)
+
+    def encrypt_file(self, src_path: str, dst_path: str, key: bytes, chunk_size: int = DEFAULT_CHUNK_SIZE) -> int:
+        """Streams and encrypts a file in fixed-size chunks using AES-256-GCM. Returns plaintext size."""
+        aesgcm = AESGCM(key)
+        total_size = 0
+        chunk_index = 0
+        with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+            dst.write(CHUNK_MAGIC)
+            current = src.read(chunk_size)
+            while True:
+                next_chunk = src.read(chunk_size) if current else b""
+                is_final = len(next_chunk) == 0
+                total_size += len(current)
+                nonce = os.urandom(12)
+                aad = struct.pack(">QB", chunk_index, 1 if is_final else 0)
+                ciphertext = aesgcm.encrypt(nonce, current, aad)
+                record = nonce + ciphertext
+                dst.write(struct.pack(">I", len(record)))
+                dst.write(record)
+                chunk_index += 1
+                if is_final:
+                    break
+                current = next_chunk
+        return total_size
+
+    def decrypt_file(self, src_path: str, dst_path: str, key: bytes) -> None:
+        """Streams and decrypts a file encrypted with encrypt_file (or legacy single-blob format)."""
+        aesgcm = AESGCM(key)
+        with open(src_path, "rb") as src:
+            magic = src.read(len(CHUNK_MAGIC))
+            if magic != CHUNK_MAGIC:
+                # Legacy single-blob format fallback
+                src.seek(0)
+                decrypted = self.decrypt_data(src.read(), key)
+                with open(dst_path, "wb") as dst:
+                    dst.write(decrypted)
+                return
+
+            chunk_index = 0
+            saw_final = False
+            with open(dst_path, "wb") as dst:
+                while True:
+                    len_bytes = src.read(4)
+                    if not len_bytes:
+                        break
+                    if len(len_bytes) != 4:
+                        raise ValueError("Corrupted encrypted file header")
+                    (record_len,) = struct.unpack(">I", len_bytes)
+                    if record_len < 12:
+                        raise ValueError("Corrupted encrypted chunk length")
+                    record = src.read(record_len)
+                    if len(record) != record_len:
+                        raise ValueError("Truncated encrypted chunk")
+                    nonce = record[:12]
+                    ciphertext = record[12:]
+                    is_final = False
+                    # Peek whether there is more data after this chunk
+                    pos = src.tell()
+                    more = len(src.read(1)) > 0
+                    src.seek(pos)
+                    is_final = not more
+                    aad = struct.pack(">QB", chunk_index, 1 if is_final else 0)
+                    plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
+                    dst.write(plaintext)
+                    chunk_index += 1
+                    if is_final:
+                        saw_final = True
+                        break
+            if not saw_final:
+                raise ValueError("Encrypted file is missing final chunk")
 
     def is_vault_initialized(self, usb_path: str) -> bool:
         """Checks if a secure vault is initialized on the USB drive."""
@@ -160,21 +257,28 @@ class USBEncryptor:
         with open(index_path, "wb") as f:
             f.write(encrypted)
 
-    def secure_shred(self, path: str):
-        """Securely shreds a file by overwriting with random data/zeros before removal."""
+    def secure_shred(self, path: str, chunk_size: int = DEFAULT_CHUNK_SIZE):
+        """Securely shreds a file using a 3-pass DoD 5220.22-M overwrite in fixed chunks before removal."""
         if os.path.exists(path) and os.path.isfile(path):
             try:
                 size = os.path.getsize(path)
                 with open(path, "r+b") as f:
-                    f.seek(0)
-                    f.write(os.urandom(size))
-                    f.flush()
-                    os.fsync(f.fileno())
-                    f.seek(0)
-                    f.write(b'\x00' * size)
-                    f.flush()
-                    os.fsync(f.fileno())
-                with open(path, "w") as f:
+                    for pass_num in range(3):
+                        f.seek(0)
+                        remaining = size
+                        while remaining > 0:
+                            to_write = min(chunk_size, remaining)
+                            if pass_num == 0:
+                                data = b'\x00' * to_write
+                            elif pass_num == 1:
+                                data = b'\xff' * to_write
+                            else:
+                                data = os.urandom(to_write)
+                            f.write(data)
+                            remaining -= to_write
+                        f.flush()
+                        os.fsync(f.fileno())
+                with open(path, "r+b") as f:
                     f.truncate(0)
                 os.remove(path)
             except Exception:
@@ -222,18 +326,13 @@ class USBEncryptor:
                     file_id = str(uuid.uuid4())
                     dest_path = os.path.join(data_dir, file_id)
                     
-                    # Read and encrypt
-                    with open(full_path, "rb") as f:
-                        plaintext = f.read()
-                    
-                    encrypted_data = self.encrypt_data(plaintext, key)
-                    with open(dest_path, "wb") as f:
-                        f.write(encrypted_data)
-                    
+                    # Stream-encrypt file in chunks
+                    file_size = self.encrypt_file(full_path, dest_path, key)
+
                     # Add to index
                     index["files"][rel_path] = {
                         "id": file_id,
-                        "size": len(plaintext)
+                        "size": file_size
                     }
                     
                     # Shred original file
@@ -261,26 +360,23 @@ class USBEncryptor:
     def add_file_to_vault(self, usb_path: str, key: bytes, local_src_path: str, relative_dest_path: str) -> bool:
         """Encrypts and adds a local file to the vault on the USB drive."""
         try:
+            # Validate relative destination path to prevent traversal in index
+            self._safe_join(usb_path, relative_dest_path)
+
             vault_dir = os.path.join(usb_path, ".secure_vault")
             data_dir = os.path.join(vault_dir, "data")
-            
-            # Read plaintext
-            with open(local_src_path, "rb") as f:
-                plaintext = f.read()
-                
+
             file_id = str(uuid.uuid4())
             dest_path = os.path.join(data_dir, file_id)
-            
-            # Encrypt and save
-            encrypted_data = self.encrypt_data(plaintext, key)
-            with open(dest_path, "wb") as f:
-                f.write(encrypted_data)
-                
+
+            # Stream-encrypt and save
+            file_size = self.encrypt_file(local_src_path, dest_path, key)
+
             # Update index
             index = self.load_index(usb_path, key)
             index["files"][relative_dest_path] = {
                 "id": file_id,
-                "size": len(plaintext)
+                "size": file_size
             }
             self.save_index(usb_path, key, index)
             return True
@@ -291,19 +387,16 @@ class USBEncryptor:
     def extract_file_from_vault(self, usb_path: str, key: bytes, file_id: str, local_dest_path: str) -> bool:
         """Decrypts a file from the vault to a local destination."""
         try:
-            encrypted_path = os.path.join(usb_path, ".secure_vault", "data", file_id)
+            data_dir = os.path.join(usb_path, ".secure_vault", "data")
+            encrypted_path = self._safe_file_id_path(data_dir, file_id)
             if not os.path.exists(encrypted_path):
                 return False
-                
-            with open(encrypted_path, "rb") as f:
-                encrypted_data = f.read()
-                
-            decrypted = self.decrypt_data(encrypted_data, key)
-            
+
             # Ensure parent directories exist
-            os.makedirs(os.path.dirname(local_dest_path), exist_ok=True)
-            with open(local_dest_path, "wb") as f:
-                f.write(decrypted)
+            parent_dir = os.path.dirname(local_dest_path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            self.decrypt_file(encrypted_path, local_dest_path, key)
             return True
         except Exception as e:
             print(f"Failed to extract file: {e}")
@@ -315,14 +408,15 @@ class USBEncryptor:
             index = self.load_index(usb_path, key)
             if relative_path not in index["files"]:
                 return False
-                
+
             file_info = index["files"][relative_path]
             file_id = file_info["id"]
-            
+
             # Shred the encrypted file
-            encrypted_path = os.path.join(usb_path, ".secure_vault", "data", file_id)
+            data_dir = os.path.join(usb_path, ".secure_vault", "data")
+            encrypted_path = self._safe_file_id_path(data_dir, file_id)
             self.secure_shred(encrypted_path)
-            
+
             # Update index
             del index["files"][relative_path]
             self.save_index(usb_path, key, index)
@@ -334,27 +428,35 @@ class USBEncryptor:
     def decrypt_temp_file(self, usb_path: str, key: bytes, file_id: str, original_name: str) -> str:
         """Decrypts a file to a secure temporary directory and returns the path."""
         try:
-            encrypted_path = os.path.join(usb_path, ".secure_vault", "data", file_id)
+            data_dir = os.path.join(usb_path, ".secure_vault", "data")
+            encrypted_path = self._safe_file_id_path(data_dir, file_id)
             if not os.path.exists(encrypted_path):
                 raise FileNotFoundError("Encrypted file not found")
-                
-            with open(encrypted_path, "rb") as f:
-                encrypted_data = f.read()
-                
-            decrypted = self.decrypt_data(encrypted_data, key)
-            
-            # Create temp directory
+
+            safe_name = os.path.basename(original_name) or "decrypted_file"
             temp_dir = tempfile.mkdtemp(prefix="cryptoshield_")
             self.temp_dirs.append(temp_dir)
-            
-            temp_file_path = os.path.join(temp_dir, original_name)
-            with open(temp_file_path, "wb") as f:
-                f.write(decrypted)
-                
+
+            temp_file_path = self._safe_join(temp_dir, safe_name)
+            self.decrypt_file(encrypted_path, temp_file_path, key)
+
             return temp_file_path
         except Exception as e:
             print(f"Temp decryption failed: {e}")
             raise
+
+    def save_biometric_model(self, usb_path: str, key: bytes, model_src_path: str) -> None:
+        """Encrypts and authenticates the biometric model onto the USB vault."""
+        biometric_dest = os.path.join(usb_path, ".secure_vault", "biometric.dat")
+        self.encrypt_file(model_src_path, biometric_dest, key)
+
+    def load_biometric_model(self, usb_path: str, key: bytes, model_dest_path: str) -> bool:
+        """Decrypts and verifies the biometric model from the USB vault. Returns False if absent."""
+        biometric_src = os.path.join(usb_path, ".secure_vault", "biometric.dat")
+        if not os.path.exists(biometric_src):
+            return False
+        self.decrypt_file(biometric_src, model_dest_path, key)
+        return True
 
     def cleanup_temp_files(self):
         """Shreds and removes all temporary directories/files created during the session."""
@@ -384,7 +486,7 @@ class USBEncryptor:
             # 1. Decrypt all files back to USB root
             for rel_path, file_info in index["files"].items():
                 file_id = file_info["id"]
-                dest_path = os.path.join(usb_path, rel_path)
+                dest_path = self._safe_join(usb_path, rel_path)
                 
                 # Extract
                 success = self.extract_file_from_vault(usb_path, key, file_id, dest_path)

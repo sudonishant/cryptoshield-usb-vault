@@ -937,6 +937,7 @@ class SecurityGUI:
         if canvas_width > 10 and canvas_height > 10:
             img_pil = img_pil.resize((canvas_width, canvas_height), Image.Resampling.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
             
+        self.cam_canvas.delete("all")
         self.webcam_canvas_image = ImageTk.PhotoImage(img_pil)
         self.cam_canvas.create_image(0, 0, anchor="nw", image=self.webcam_canvas_image)
         

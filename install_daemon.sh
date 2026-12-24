@@ -7,6 +7,7 @@ echo "=================================================="
 echo "    INSTALLING CRYPTOSHIELD AUTO-POPUP DAEMON     "
 echo "=================================================="
 
+REPO_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 BIN_DIR="$HOME/.local/bin"
 AUTOSTART_DIR="$HOME/.config/autostart"
 DAEMON_SCRIPT="$BIN_DIR/cryptoshield-daemon.py"
@@ -19,17 +20,19 @@ mkdir -p "$AUTOSTART_DIR"
 # 1. Write the Python daemon script
 echo "Writing daemon background script to $DAEMON_SCRIPT..."
 cat << 'EOF' > "$DAEMON_SCRIPT"
+import getpass
 import os
 import json
 import subprocess
 import time
 import sys
 
-USER = os.environ.get('USER', 'nishant')
+USER = os.environ.get('USER') or getpass.getuser()
 active_pid = None
 active_path = None
-# Local path to the compiled Unlock executable
-UNLOCK_EXE = f"/home/nishant/.gemini/antigravity/scratch/secure-usb-lock/dist/Unlock"
+# Local path to the repository and compiled Unlock executable
+REPO_DIR = "__REPO_DIR__"
+UNLOCK_EXE = os.path.join(REPO_DIR, "dist", "Unlock")
 
 def get_vault_mountpoints():
     """Checks for any mounted removable USB devices that contain a secure vault."""
@@ -96,7 +99,7 @@ try:
                     else:
                         active_pid = subprocess.Popen(
                             ["python3", "main.py"],
-                            cwd="/home/nishant/.gemini/antigravity/scratch/secure-usb-lock",
+                            cwd=REPO_DIR,
                             env=env
                         )
         else:
@@ -112,6 +115,7 @@ except KeyboardInterrupt:
     sys.exit(0)
 EOF
 
+sed -i "s|__REPO_DIR__|$REPO_DIR|g" "$DAEMON_SCRIPT"
 chmod +x "$DAEMON_SCRIPT"
 
 # 2. Write the Autostart Desktop Entry

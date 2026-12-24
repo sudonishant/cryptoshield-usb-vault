@@ -5,6 +5,7 @@ dist/
 data/
 .secure_vault/
 *.pyc
+*.spec
 .pytest_cache/
 mock_usb_*
 mock_extract_*
