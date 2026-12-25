@@ -371,7 +371,9 @@ class CryptoshieldApp:
                 self.gui.log(f"[AUTH FAILED] Incorrect PIN or corrupted index: {err}")
                 self.gui.entered_pin = ""
                 self.gui.pin_display_var.set("RETRY PIN")
-                messagebox.showerror("Error", "Authentication Failed. Incorrect PIN or tampered vault.")
+                if hasattr(self.gui, "unlock_passphrase_entry") and self.gui.unlock_passphrase_entry.winfo_exists():
+                    self.gui.unlock_passphrase_entry.delete(0, tk.END)
+                messagebox.showerror("Error", "Authentication Failed. Incorrect passphrase/PIN or tampered vault.")
 
             self._ui(on_failure)
 

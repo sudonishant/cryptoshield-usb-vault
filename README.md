@@ -27,9 +27,9 @@ You will need a Linux machine with Python 3, a webcam, and a USB pen drive.
 ---
 
 ## 🔒 How the System Works (Working Mechanism)
-1. **Cryptography**: When you lock your files, they are zipped in-memory and encrypted using **AES-256-GCM** (Galois/Counter Mode). The key is derived using **PBKDF2** with SHA-256, taking your PIN and a random salt (16 bytes) as input. GCM ensures that no one can tamper with or modify the encrypted data without invalidating the cryptographic signature.
+1. **Cryptography**: Files are encrypted in authenticated chunks using **AES-256-GCM** (Galois/Counter Mode). New vaults derive the 256-bit key using memory-hard **scrypt** (`N=65536, r=8, p=1`, 16-byte random salt) stored in `vault.meta`, with legacy **PBKDF2-HMAC-SHA256** (`600,000` default iterations) retained strictly for opening older vaults. New vaults created through the UI require a strong passphrase (minimum 12 characters) instead of a short numeric PIN.
 2. **Biometrics**: We use OpenCV's **LBPH (Local Binary Patterns Histograms) Face Recognizer** to match your face. Unlike deep learning models that require heavy GPU execution, LBPH is lightweight, runs locally, and performs histogram comparisons on texture features of the face.
-3. **Secure Shredding**: Standard file deletion in OS only removes pointers, leaving data intact. CryptoShield overwrites files with random bytes, then zeros, and flushes it to disk before removing the files, preventing standard file recovery tools from restoring them.
+3. **Best-Effort Overwrite & Safe Deletion**: During locking, CryptoShield validates every entry with `lstat` and `O_NOFOLLOW`, rejects symlinks, non-regular files, and hard links, durably writes and `fsync`s `index.enc` before deleting originals, and only then performs a 3-pass overwrite and inode-checked removal. Note: software overwriting cannot guarantee erasure on wear-leveled flash/SSD media (see Section 6).
 
 ---
 
@@ -64,3 +64,8 @@ If we deploy this as a real security solution, there are major hardware, softwar
 ### 6. Wear-Leveling & SSD Shredding Limits (डेटा डिलीट होने के बाद भी रिकवरी का डर)
 * **Problem**: Solid-State storage wear-leveling defeats software shredding.
 * **Explanation (Hinglish)**: Flash memory/pen drives block-by-block write wear-leveling techniques use karti hain taaki memory jaldi kharab na ho. Is wajah se, jab hum software se data par overwrite (shred) karte hain, toh pen drive ka internal controller purane data block ko physically delete karne ke bajay ek naye block me data write kar deta hai. Purana plaintext data ab bhi physical flash blocks me chip ke andar pada rehta hai jo expert labs dump kar sakti hain.
+
+### 7. Offline Guessing Limit (कॉपी किए गए वॉल्ट पर लॉकआउट काम नहीं करता)
+* **Problem**: Application-level retry limits cannot protect a copied vault.
+* **Explanation**: Anyone with physical possession of the USB drive (or a copy of `.secure_vault/vault.meta` and `index.enc`) can test candidate passphrases offline without using this app.
+* **Mitigation**: Use a high-entropy passphrase (12+ unique characters; avoid numeric-only PINs). CryptoShield uses memory-hard `scrypt` for new vaults to slow offline cracking, and treats face recognition only as a local convenience — it does not protect offline vault data on its own.

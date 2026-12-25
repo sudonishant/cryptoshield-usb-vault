@@ -2,7 +2,7 @@ import unittest
 import os
 import shutil
 import tempfile
-from encryptor import USBEncryptor
+from encryptor import USBEncryptor, validate_passphrase
 
 try:
     import numpy as np
@@ -180,6 +180,126 @@ class TestContainerCryptography(unittest.TestCase):
             f.write(b"<opencv_storage><attacker_model/></opencv_storage>")
         with self.assertRaises(Exception):
             self.encryptor.load_biometric_model(self.temp_dir, key, dst_model)
+
+    def test_lock_drive_rejects_symlink_to_external_file(self):
+        """CS-001 regression: symlink to external file must never be followed or shredded."""
+        usb_dir = tempfile.mkdtemp(prefix="cs_usb_")
+        ext_dir = tempfile.mkdtemp(prefix="cs_ext_")
+        try:
+            ext_secret = os.path.join(ext_dir, "victim.txt")
+            original_bytes = b"DO NOT SHRED EXTERNAL DATA"
+            with open(ext_secret, "wb") as f:
+                f.write(original_bytes)
+
+            good_file = os.path.join(usb_dir, "normal.txt")
+            with open(good_file, "wb") as f:
+                f.write(b"safe usb content")
+
+            evil_link = os.path.join(usb_dir, "evil_link.txt")
+            os.symlink(ext_secret, evil_link)
+
+            ok, msg = self.encryptor.lock_drive(usb_dir, self.pin, "SymlinkTest")
+            self.assertFalse(ok)
+            self.assertIn("incomplete", msg.lower())
+
+            # External target must remain completely untouched
+            with open(ext_secret, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+            # Symlink itself must not have been removed
+            self.assertTrue(os.path.islink(evil_link))
+            # Legitimate file was still indexed & locked
+            key = self.encryptor.get_vault_key(usb_dir, self.pin)
+            idx = self.encryptor.load_index(usb_dir, key)
+            self.assertIn("normal.txt", idx["files"])
+            self.assertNotIn("evil_link.txt", idx["files"])
+        finally:
+            shutil.rmtree(usb_dir, ignore_errors=True)
+            shutil.rmtree(ext_dir, ignore_errors=True)
+
+    def test_lock_drive_rejects_symlink_directory(self):
+        """CS-001 regression: symlinked directory must not be traversed or shredded."""
+        usb_dir = tempfile.mkdtemp(prefix="cs_usb_dir_")
+        ext_dir = tempfile.mkdtemp(prefix="cs_ext_dir_")
+        try:
+            ext_file = os.path.join(ext_dir, "secret.txt")
+            with open(ext_file, "wb") as f:
+                f.write(b"external dir data")
+
+            link_dir = os.path.join(usb_dir, "linked_folder")
+            os.symlink(ext_dir, link_dir)
+
+            ok, msg = self.encryptor.lock_drive(usb_dir, self.pin, "SymlinkDirTest")
+            self.assertFalse(ok)
+            self.assertIn("incomplete", msg.lower())
+            with open(ext_file, "rb") as f:
+                self.assertEqual(f.read(), b"external dir data")
+            self.assertTrue(os.path.islink(link_dir))
+        finally:
+            shutil.rmtree(usb_dir, ignore_errors=True)
+            shutil.rmtree(ext_dir, ignore_errors=True)
+
+    def test_lock_drive_rejects_hard_link(self):
+        """CS-001 regression: hard-linked file (st_nlink > 1) must not be shredded."""
+        usb_dir = tempfile.mkdtemp(prefix="cs_usb_hl_")
+        ext_dir = tempfile.mkdtemp(prefix="cs_ext_hl_")
+        try:
+            ext_file = os.path.join(ext_dir, "shared.txt")
+            with open(ext_file, "wb") as f:
+                f.write(b"hard-linked payload")
+
+            hl_path = os.path.join(usb_dir, "alias.txt")
+            os.link(ext_file, hl_path)
+
+            ok, msg = self.encryptor.lock_drive(usb_dir, self.pin, "HardlinkTest")
+            self.assertFalse(ok)
+            self.assertIn("incomplete", msg.lower())
+            with open(ext_file, "rb") as f:
+                self.assertEqual(f.read(), b"hard-linked payload")
+            self.assertTrue(os.path.exists(hl_path))
+        finally:
+            shutil.rmtree(usb_dir, ignore_errors=True)
+            shutil.rmtree(ext_dir, ignore_errors=True)
+
+    def test_secure_shred_refuses_symlink_and_wrong_inode(self):
+        """CS-001 regression: secure_shred rejects symlinks and mismatched expected_id."""
+        target = os.path.join(self.temp_dir, "target.txt")
+        with open(target, "wb") as f:
+            f.write(b"keep me safe")
+        sym = os.path.join(self.temp_dir, "sym.txt")
+        os.symlink(target, sym)
+
+        self.assertFalse(self.encryptor.secure_shred(sym))
+        self.assertTrue(os.path.islink(sym))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"keep me safe")
+
+        self.assertFalse(self.encryptor.secure_shred(target, expected_id=(0, 0)))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"keep me safe")
+
+    def test_scrypt_kdf_and_passphrase_validation(self):
+        """CS-002 regression: default encryptor uses memory-hard scrypt and rejects weak PINs."""
+        scrypt_dir = tempfile.mkdtemp(prefix="cs_scrypt_")
+        try:
+            enc = USBEncryptor(scrypt_n=2**14, scrypt_r=8, scrypt_p=1)
+            self.assertEqual(enc.kdf, "scrypt")
+            passphrase = "correct-horse-battery-staple"
+            enc.initialize_vault(scrypt_dir, passphrase, "ScryptVault")
+            key = enc.get_vault_key(scrypt_dir, passphrase)
+            self.assertEqual(len(key), 32)
+            with open(os.path.join(scrypt_dir, ".secure_vault", "vault.meta"), "r") as f:
+                import json
+                meta = json.load(f)
+            self.assertEqual(meta["kdf"], "scrypt")
+            self.assertEqual(meta["scrypt_params"]["n"], 2**14)
+        finally:
+            shutil.rmtree(scrypt_dir, ignore_errors=True)
+
+        self.assertFalse(validate_passphrase("1234")[0])
+        self.assertFalse(validate_passphrase("12345678")[0])
+        self.assertFalse(validate_passphrase("aaaaaaaaaaaa")[0])
+        self.assertFalse(validate_passphrase("123456789012")[0])
+        self.assertTrue(validate_passphrase("correct-horse-99!")[0])
 
 
 @unittest.skipUnless(HAS_CV2, "OpenCV (cv2) is not installed in this environment")

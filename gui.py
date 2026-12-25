@@ -5,6 +5,7 @@ from PIL import Image, ImageTk
 import time
 import math
 import os
+from encryptor import validate_passphrase
 
 class SecurityGUI:
     def __init__(self, root, controller):
@@ -374,8 +375,8 @@ class SecurityGUI:
         drive_path = self.drive_var.get() or "None Selected"
         tk.Label(cfg_frame, text=drive_path, font=("Courier New", 10, "bold"), fg=self.accent_cyan, bg=self.bg_panel).pack(anchor="w", padx=15, pady=(0, 10))
         
-        # PIN Entry
-        tk.Label(cfg_frame, text="Enter Security PIN (4-8 digits):", font=("Helvetica", 10, "bold"), fg=self.text_white, bg=self.bg_panel).pack(anchor="w", padx=15, pady=5)
+        # Passphrase Entry (strong secret required to resist offline guessing)
+        tk.Label(cfg_frame, text="Enter Vault Passphrase (min 12 chars):", font=("Helvetica", 10, "bold"), fg=self.text_white, bg=self.bg_panel).pack(anchor="w", padx=15, pady=5)
         self.setup_pin_entry.pack_forget()
         self.setup_pin_entry = tk.Entry(
             cfg_frame, 
@@ -385,11 +386,20 @@ class SecurityGUI:
             bd=1, 
             relief="solid",
             insertbackground=self.accent_cyan, 
-            font=("Helvetica", 14, "bold"), 
+            font=("Helvetica", 12, "bold"), 
             justify="center",
-            width=18
+            width=22
         )
         self.setup_pin_entry.pack(anchor="w", padx=15, pady=5)
+        tk.Label(
+            cfg_frame,
+            text="Use a unique passphrase (not a short numeric PIN). Offline copies can be guessed without hardware lockout.",
+            font=("Helvetica", 8),
+            fg=self.text_dim,
+            bg=self.bg_panel,
+            wraplength=320,
+            justify=tk.LEFT,
+        ).pack(anchor="w", padx=15, pady=(0, 6))
         
         # Label Entry
         tk.Label(cfg_frame, text="Vault Identifier Label:", font=("Helvetica", 10, "bold"), fg=self.text_white, bg=self.bg_panel).pack(anchor="w", padx=15, pady=5)
@@ -493,18 +503,39 @@ class SecurityGUI:
         )
         pad_frame.pack(fill="both", expand=True, pady=(0, 10))
         
-        # PIN Display
+        # Passphrase / Legacy PIN Display & Entry
+        tk.Label(
+            pad_frame,
+            text="Passphrase (or legacy PIN via keypad):",
+            font=("Helvetica", 8, "bold"),
+            fg=self.text_dim,
+            bg=self.bg_panel,
+        ).pack(anchor="w", padx=15, pady=(8, 0))
+        self.unlock_passphrase_entry = tk.Entry(
+            pad_frame,
+            show="*",
+            font=("Courier New", 12, "bold"),
+            bg=self.bg_well,
+            fg=self.accent_amber,
+            insertbackground=self.accent_cyan,
+            relief="solid",
+            bd=1,
+            justify="center",
+        )
+        self.unlock_passphrase_entry.pack(fill="x", padx=15, pady=(4, 4))
+        self.unlock_passphrase_entry.bind("<Return>", lambda _e: self.trigger_unlock())
+
         self.pin_display = tk.Label(
             pad_frame, 
             textvariable=self.pin_display_var, 
-            font=("Courier New", 16, "bold"), 
+            font=("Courier New", 12, "bold"), 
             bg=self.bg_well, 
             fg=self.accent_amber, 
-            height=2, 
+            height=1, 
             relief="solid", 
             bd=1
         )
-        self.pin_display.pack(fill="x", padx=15, pady=10)
+        self.pin_display.pack(fill="x", padx=15, pady=(2, 6))
         
         # Numeric keypad
         numpad_grid = tk.Frame(pad_frame, bg=self.bg_panel)
@@ -776,12 +807,14 @@ class SecurityGUI:
         if char == "CLEAR":
             self.entered_pin = ""
             self.pin_display_var.set("ENTER PIN")
+            if hasattr(self, "unlock_passphrase_entry"):
+                self.unlock_passphrase_entry.delete(0, tk.END)
         elif char == "UNLOCK":
             self.trigger_unlock()
         else:
             if self.pin_display_var.get() in ["ENTER PIN", "RETRY PIN"]:
                 self.entered_pin = ""
-            if len(self.entered_pin) < 8:
+            if len(self.entered_pin) < 16:
                 self.entered_pin += char
                 self.pin_display_var.set("● " * len(self.entered_pin))
 
@@ -789,16 +822,22 @@ class SecurityGUI:
         if not self.drive_var.get():
             messagebox.showerror("Error", "No USB drive directory selected!")
             return
-        if not self.entered_pin:
-            messagebox.showerror("Error", "Please enter your security PIN!")
+        secret = ""
+        if hasattr(self, "unlock_passphrase_entry") and self.unlock_passphrase_entry.winfo_exists():
+            secret = self.unlock_passphrase_entry.get()
+        if not secret:
+            secret = self.entered_pin
+        if not secret:
+            messagebox.showerror("Error", "Please enter your vault passphrase or PIN!")
             return
         self.log("[AUTH GATEWAY] Initializing key verification...")
-        self.controller.handle_unlock_request(self.entered_pin)
+        self.controller.handle_unlock_request(secret)
 
     def start_face_enrollment(self):
         pin = self.setup_pin_entry.get()
-        if len(pin) < 4 or len(pin) > 8 or not pin.isdigit():
-            messagebox.showerror("Error", "PIN must be between 4 and 8 digits!")
+        ok, msg = validate_passphrase(pin)
+        if not ok:
+            messagebox.showerror("Weak Passphrase", msg)
             return
         self.log("[BIOMETRIC RECORDER] Opening camera feed. Align face in targeting box...")
         self.btn_enroll_face.config(state="disabled")
@@ -806,6 +845,10 @@ class SecurityGUI:
 
     def finalize_vault_setup(self):
         pin = self.setup_pin_entry.get()
+        ok, msg = validate_passphrase(pin)
+        if not ok:
+            messagebox.showerror("Weak Passphrase", msg)
+            return
         label = self.setup_label_entry.get().strip() or "SecureUSB"
         self.controller.handle_finalize_vault(pin, label)
 
